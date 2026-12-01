@@ -174,7 +174,9 @@ pub(crate) fn build_response_from_cache(msg: &Message, entry: &CacheEntry, keep_
                 Record::from_rdata(query.name().clone(), reply_ttl, RData::MX(MX::new(*preference, exchange_name)))
             }
             CacheRecord::Txt(txt_data) => {
-                Record::from_rdata(query.name().clone(), reply_ttl, RData::TXT(TXT::new(txt_data.clone())))
+                let txt = TXT::try_new(txt_data.iter().map(|part| part.as_bytes()))
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                Record::from_rdata(query.name().clone(), reply_ttl, RData::TXT(txt))
             }
             CacheRecord::Https(svcb) => {
                 Record::from_rdata(query.name().clone(), reply_ttl, RData::HTTPS(HTTPS(svcb.clone())))
@@ -401,6 +403,35 @@ mod tests {
         assert!(resp.metadata.recursion_available);
         assert_eq!(resp.metadata.response_code, ResponseCode::ServFail);
         assert_eq!(resp.queries.len(), 1);
+    }
+
+    #[test]
+    fn test_build_response_from_cache_txt() {
+        let msg = make_query_msg("txt.example.com", RecordType::TXT).unwrap();
+        for (parts, valid) in [
+            (vec!["v=spf1 -all".to_string(), "a".repeat(255)], true),
+            (vec!["a".repeat(256)], false),
+            (vec!["a".repeat(255); 256], false),
+        ] {
+            let entry = CacheEntry {
+                records: vec![CacheRecord::Txt(parts.clone())].into(),
+                created_at: std::time::Instant::now(),
+                ttl: 300,
+            };
+            let result = build_response_from_cache(&msg, &entry, true);
+            if valid {
+                let response = result.unwrap();
+                assert_eq!(response.answers[0].ttl, 300);
+                let RData::TXT(txt) = &response.answers[0].data else {
+                    panic!("expected TXT record");
+                };
+                let data: Vec<&[u8]> = txt.txt_data.iter().map(|part| part.as_ref()).collect();
+                assert_eq!(data, parts.iter().map(|part| part.as_bytes()).collect::<Vec<_>>());
+                assert!(response.to_vec().is_ok());
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
     }
 
     #[tokio::test]
