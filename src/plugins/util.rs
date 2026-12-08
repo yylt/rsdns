@@ -292,7 +292,11 @@ pub(crate) fn is_change_event(kind: &EventKind) -> bool {
     )
 }
 
+// ponytail: 全局锁限制重载峰值；只有重载延迟成为瓶颈时再考虑有界并发。
+static FILE_RELOAD_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// Watches `path` and calls `on_change` whenever its content is replaced.
+/// All file watchers share a lock so groups and hosts rebuild serially.
 ///
 /// The watch is installed on the **parent directory**, not on the file itself.
 /// Most writers (editors, `sed -i`, `mv tmp target`) replace the file via
@@ -325,6 +329,7 @@ pub(crate) fn watch_file(path: &Path, on_change: impl Fn() + Send + 'static) {
                 return;
             }
             if event.paths.iter().any(|p| p == &target) {
+                let _reload = FILE_RELOAD_LOCK.lock();
                 on_change();
             }
         }
@@ -516,6 +521,49 @@ mod tests {
         assert!(!is_change_event(&EventKind::Access(AccessKind::Close(AccessMode::Read))));
         assert!(!is_change_event(&EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))));
         assert!(!is_change_event(&EventKind::Access(AccessKind::Open(AccessMode::Any))));
+    }
+
+    #[tokio::test]
+    async fn test_watch_file_serializes_reload_across_files() {
+        let dir = std::env::temp_dir().join(format!("rsdns-serial-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let paths = [dir.join("groups.txt"), dir.join("hosts.txt")];
+        for (index, path) in paths.iter().enumerate() {
+            std::fs::write(path, "initial\n").unwrap();
+            let active = active.clone();
+            let peak = peak.clone();
+            let tx = tx.clone();
+            watch_file(path, move || {
+                use std::sync::atomic::Ordering::SeqCst;
+                let concurrent = active.fetch_add(1, SeqCst) + 1;
+                peak.fetch_max(concurrent, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                active.fetch_sub(1, SeqCst);
+                let _ = tx.send(index);
+            });
+        }
+        for round in 0..3 {
+            for path in &paths {
+                std::fs::write(path, format!("update {round}\n")).unwrap();
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut seen = [false; 2];
+                while !seen.iter().all(|seen| *seen) {
+                    seen[rx.recv().await.unwrap()] = true;
+                }
+            })
+            .await
+            .expect("both file watchers must finish reloading");
+        }
+        // These exact paths were created by this test under the temporary directory.
+        for path in &paths {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// 复现「第一次修改正常重载、第二次起失效」：写入方通过 rename 替换文件

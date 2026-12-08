@@ -10,8 +10,8 @@
 //!   entries are excluded on read and evicted in the background, so a hit
 //!   is always fresh — there is no stale serving.
 //! - [`Cache::write_back`]: after the rules stage fills `ctx.response`, if
-//!   the response came from upstream (`ctx.action` starts with "forward")
-//!   and `!ctx.skip_cache`, it is written to cache.
+//!   `ctx.action` starts with "forward" but not "forward-cache", and
+//!   `!ctx.skip_cache`, it is written to cache. Cache hits never renew expiry.
 
 use ahash::RandomState;
 use hickory_proto::rr::rdata::svcb::SVCB;
@@ -293,7 +293,7 @@ impl Cache {
             return;
         }
         if let Some(response) = ctx.response.as_ref() {
-            if ctx.action.starts_with("forward") {
+            if ctx.action.starts_with("forward") && !ctx.action.starts_with("forward-cache") {
                 // rules 的 ttl 覆盖已应用在 response 上。
                 let rewrite_ttl = None;
                 cache_upstream_response(&self.cache, &ctx.key, response, rewrite_ttl).await;
@@ -418,6 +418,43 @@ mod tests {
             assert_eq!(remaining, 5, "keep_ttl should return original TTL");
         } else {
             panic!("expected Fresh");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cache_hits_do_not_reset_expiry() {
+        for keep_ttl in [false, true] {
+            for record in [
+                CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4)),
+                CacheRecord::NxDomain,
+                CacheRecord::NoData,
+            ] {
+                let stage = Cache {
+                    cache: DnsCache::new_metric(10, 120, 3600, keep_ttl),
+                };
+                let key = CacheKey::new("hit.test", RecordType::A);
+                stage.cache.put(key.clone(), vec![record], 300).await;
+                let CacheResult::Fresh(original) = stage.cache.get_cached(&key).await else {
+                    panic!("expected initial cache entry");
+                };
+                let mut ctx = QueryContext::new(
+                    crate::plugins::util::make_query_msg("hit.test", RecordType::A).unwrap(),
+                    key.clone(),
+                    std::net::SocketAddr::from_str("127.0.0.1:5353").unwrap(),
+                    "udp",
+                    Instant::now(),
+                    0,
+                );
+                for _ in 0..3 {
+                    assert!(stage.lookup(&mut ctx).await.is_respond());
+                    stage.write_back(&ctx).await;
+                    let CacheResult::Fresh(entry) = stage.cache.get_cached(&key).await else {
+                        panic!("expected cache entry after hit");
+                    };
+                    assert_eq!(entry.created_at, original.created_at, "cache hit must not restart expiry");
+                    assert_eq!(entry.ttl, original.ttl, "cache hit must not rewrite TTL");
+                }
+            }
         }
     }
 
