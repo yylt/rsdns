@@ -11,6 +11,7 @@
 
 use log::{info, warn};
 use parking_lot::RwLock;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -42,7 +43,7 @@ struct GroupState {
     /// Active trie (atomically replaced on reload).
     current: RwLock<GroupTrie>,
     /// Fingerprint of the last successfully loaded file content.
-    last_files: parking_lot::Mutex<Option<Vec<String>>>,
+    last_files: parking_lot::Mutex<Option<u64>>,
 }
 
 impl GroupState {
@@ -119,9 +120,19 @@ fn read_file_domains(files: &[GroupFile]) -> std::io::Result<Vec<String>> {
     Ok(all)
 }
 
+/// 对排序后的域名计算定长指纹，避免为变更检测常驻保留完整列表。
+fn file_fingerprint(domains: &mut [String]) -> u64 {
+    domains.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    domains.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// 单次组重载：读取文件源，内容有变化则重建 trie 并原子替换。
 fn reload_group(state: &Arc<GroupState>, metrics: &GroupsMetrics) {
-    let file_domains = match read_file_domains(&state.files) {
+    // 同组多个文件的 watcher 共享此锁，避免并发读取和构建多份 trie。
+    let mut last = state.last_files.lock();
+    let mut file_domains = match read_file_domains(&state.files) {
         Ok(d) => d,
         Err(e) => {
             warn!("reload group '{}' failed: {}", state.name, e);
@@ -129,20 +140,15 @@ fn reload_group(state: &Arc<GroupState>, metrics: &GroupsMetrics) {
         }
     };
 
-    // 内容指纹：排序后的域名列表。无变化则跳过重建。
-    let mut fingerprint = file_domains.clone();
-    fingerprint.sort_unstable();
-    {
-        let mut last = state.last_files.lock();
-        if last.as_ref() == Some(&fingerprint) {
-            return;
-        }
-        *last = Some(fingerprint);
+    let fingerprint = file_fingerprint(&mut file_domains);
+    if *last == Some(fingerprint) {
+        return;
     }
 
     let version = state.current.read().version + 1;
     let new_trie = build_group_trie(&state.inline, &file_domains, version);
     *state.current.write() = new_trie;
+    *last = Some(fingerprint);
     metrics
         .entries
         .with_label_values(&[&state.name])
@@ -190,9 +196,11 @@ pub fn init(config: &Config, registry: &MetricsRegistry) -> Groups {
     for cfg in config.groups.iter() {
         let state = Arc::new(GroupState::build_from(cfg));
         // 初始加载：同步读入内联 + file 源。
-        match read_file_domains(&state.files).map(|d| build_group_trie(&state.inline, &d, 0)) {
-            Ok(trie) => {
-                *state.current.write() = trie;
+        match read_file_domains(&state.files) {
+            Ok(mut domains) => {
+                let fingerprint = file_fingerprint(&mut domains);
+                *state.current.write() = build_group_trie(&state.inline, &domains, 0);
+                *state.last_files.lock() = Some(fingerprint);
                 info!(
                     "group '{}': {} entries ({} inline, {} file source(s))",
                     state.name,
@@ -288,6 +296,66 @@ mod tests {
         assert!(trie.trie.lookup("doubleclick.net").is_some());
         assert!(trie.trie.lookup("example.com").is_none());
         assert_eq!(trie.entry_count, 2);
+    }
+
+    #[tokio::test]
+    async fn test_reload_unchanged_file_skips_rebuild() {
+        let path = std::env::temp_dir().join(format!("rsdns-group-unchanged-{}.txt", std::process::id()));
+        std::fs::write(&path, "one.example\ntwo.example\n").unwrap();
+        let config = Config {
+            groups: vec![GroupConfig {
+                name: "test".into(),
+                domains: vec![format!("file://{}", path.display())],
+                skip_cache: false,
+                skip_balance: false,
+            }],
+            ..Config::default()
+        };
+        let registry = MetricsRegistry::new();
+        let groups = init(&config, &registry);
+        let state = &groups.groups[0];
+        for _ in 0..3 {
+            reload_group(state, groups.metrics.get().unwrap());
+            assert_eq!(state.current.read().version, 0, "unchanged content must not rebuild the trie");
+        }
+        assert_eq!(state.current.read().entry_count, 2);
+        assert!(state.current.read().trie.lookup("one.example").is_some());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_reload_changed_domains_and_ignore_order() {
+        let path = std::env::temp_dir().join(format!("rsdns-group-changed-{}.txt", std::process::id()));
+        let state = Arc::new(GroupState::build_from(&GroupConfig {
+            name: "test".into(),
+            domains: vec!["inline.example".into(), format!("file://{}", path.display())],
+            skip_cache: false,
+            skip_balance: false,
+        }));
+        let registry = MetricsRegistry::new();
+        let metrics = GroupsMetrics::new(&registry);
+        for (content, version) in [
+            ("one.example\ntwo.example\n", 1),
+            ("two.example\none.example # comment\n", 1),
+            ("three.example\n", 2),
+            ("three.example\n", 2),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            reload_group(&state, &metrics);
+            assert_eq!(state.current.read().version, version);
+        }
+        let current = state.current.read();
+        assert_eq!(current.entry_count, 2);
+        assert!(current.trie.lookup("inline.example").is_some());
+        assert!(current.trie.lookup("three.example").is_some());
+        assert!(current.trie.lookup("one.example").is_none());
+        std::fs::remove_file(&path).unwrap();
+        // 读取失败不得推进指纹或替换当前 trie。
+        let fingerprint = *state.last_files.lock();
+        drop(current);
+        reload_group(&state, &metrics);
+        assert_eq!(*state.last_files.lock(), fingerprint);
+        assert_eq!(state.current.read().version, 2);
     }
 
     #[test]
