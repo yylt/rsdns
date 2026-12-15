@@ -853,7 +853,7 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::tls::{generate_self_signed, load_server_config};
+    use crate::common::tls::{generate_self_signed, load_server_config, tls_client_config};
     use crate::config::Config;
     use crate::plugins::util::make_query_msg;
     use crate::plugins::{balance, cache, cloudflare, groups, hosts, logs, rules};
@@ -1007,10 +1007,7 @@ mod tests {
         {
             roots.add(c).unwrap();
         }
-        let client_cfg = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        (server_cfg, client_cfg)
+        (server_cfg, tls_client_config(roots))
     }
 
     #[test]
@@ -1186,9 +1183,7 @@ mod tests {
             srv.serve_doh3(socket, tls, addr).await.unwrap();
         });
 
-        let untrusted = rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let untrusted = tls_client_config(rustls::RootCertStore::empty());
         assert!(timeout(
             IO_TIMEOUT,
             hickory_net::h3::H3ClientStream::builder()

@@ -6,6 +6,7 @@
 //! either from the explicit `tls_cert` / `tls_key` PEM files or from an
 //! in-memory ECDSA P-256 self-signed certificate generated at startup.
 
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::io::BufReader;
@@ -13,27 +14,38 @@ use std::sync::Arc;
 
 use crate::config::Config;
 
-pub fn install_crypto_provider() {
+fn crypto_provider() -> Arc<CryptoProvider> {
+    if let Some(provider) = CryptoProvider::get_default() {
+        return provider.clone();
+    }
+
     #[cfg(feature = "ring")]
     rustls::crypto::ring::default_provider().install_default().ok();
 
     #[cfg(feature = "aws-lc-rs")]
     rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
+
+    CryptoProvider::get_default()
+        .expect("TLS crypto provider not installed")
+        .clone()
 }
 
 pub fn default_tls_client_config() -> Arc<ClientConfig> {
-    install_crypto_provider();
-
     let native_certs = rustls_native_certs::load_native_certs().expect("load native certs");
 
     let mut root_store = RootCertStore::empty();
     for cert in native_certs {
         root_store.add(cert).ok();
     }
-    let config = ClientConfig::builder()
+    Arc::new(tls_client_config(root_store))
+}
+
+pub fn tls_client_config(root_store: RootCertStore) -> ClientConfig {
+    ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS provider must support default protocol versions")
         .with_root_certificates(root_store)
-        .with_no_client_auth();
-    Arc::new(config)
+        .with_no_client_auth()
 }
 
 /// Loads a server TLS config from PEM cert/key bytes.
@@ -42,8 +54,6 @@ pub fn default_tls_client_config() -> Arc<ClientConfig> {
 /// chain certificates.  `key_pem` is a PKCS#8 / PKCS#1 / SEC1 private key.
 /// The private key must match the leaf certificate's public key.
 pub fn load_server_config(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<ServerConfig>, String> {
-    install_crypto_provider();
-
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_pem))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("parse certificate PEM: {e}"))?;
@@ -55,7 +65,9 @@ pub fn load_server_config(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<ServerC
         .map_err(|e| format!("parse key PEM: {e}"))?
         .ok_or_else(|| String::from("no private key found in tls_key"))?;
 
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("configure TLS protocol versions: {e}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("certificate/private key mismatch or invalid: {e}"))?;
