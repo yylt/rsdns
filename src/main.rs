@@ -114,7 +114,7 @@ async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let logs = plugins::logs::init(&config, &metrics).await?;
     let hosts = plugins::hosts::init(&config, &metrics);
     let groups = plugins::groups::init(&config, &metrics);
-    let cache = plugins::cache::init(&config, &metrics);
+    let cache = plugins::cache::init(&config, &metrics)?;
     let balance = plugins::balance::init(&config);
     let mut cloudflare = plugins::cloudflare::init(&config);
     let upstreams = upstream::init(&config, &metrics, &hosts, &balance).await?;

@@ -20,7 +20,7 @@ make ci      # run fmt + clippy + check + test
 - **Query pipeline** (`server.rs:handle_query`): fixed stages `hosts → groups → cache → rules`; `upstream` is **not** a stage — it is assembled at startup into `upstream::Upstreams` (a concrete type holding the named groups) and held directly by the `rules` stage for forward/cname; fallback returns NXDOMAIN/SERVFAIL.
   - **Cache records**: A, AAAA, CNAME, MX, TXT, and HTTPS are cached. NXDOMAIN is negatively cached. Hosts and block responses are never cached.
 - **Rules**: ordered by priority. Actions: `block` (NXDomain or poison IP), `cname` (rewrite + recursive resolve), `forward` (named upstream pool, optional TTL override).
-- **Cache**: LRU with configurable capacity, TTL clamping; per-entry TTL via moka `Expiry` — expired entries are evicted automatically (no stale serving; upstream failure → SERVFAIL).
+- **Cache**: LRU with configurable capacity, TTL clamping and per-entry moka `Expiry`. `cache.stale` (seconds, default 600; 0 disables) retains eligible positive answers after expiry for fallback only on whole-group forward failure. Serve stale with TTL 0, never write it back; respect `skip_cache` and DO/CD exclusions.
 - **Connection pool**: one shared connection per server, serialized connection establishment, per-IP exponential backoff (2/4/8/16/32s), per-address-family preference; group query_timeout (default 5s) and per-server attempt_timeout (default 2s).
 
 ## 配置同步

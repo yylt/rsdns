@@ -84,22 +84,32 @@ impl Config {
     }
 }
 
-/// Cache behaviour tuning.  All fields are optional; missing fields use
-/// the defaults defined in `DnsCache::new()`.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// Cache behaviour tuning. All fields are optional.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CacheConfig {
     /// LRU capacity (default 4096).
-    #[serde(default)]
     pub size: Option<usize>,
     /// Minimum TTL to clamp responses to (seconds).
-    #[serde(default)]
     pub min_ttl: Option<u32>,
     /// Maximum TTL to clamp responses to (seconds).
-    #[serde(default)]
     pub max_ttl: Option<u32>,
     /// If `true`, preserve the upstream's original TTL (overrides `min_ttl`/`max_ttl`).
-    #[serde(default)]
     pub keep_ttl: Option<bool>,
+    /// Extra seconds to retain positive answers for upstream failures (default 600, 0 disables).
+    pub stale: u32,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            size: None,
+            min_ttl: None,
+            max_ttl: None,
+            keep_ttl: None,
+            stale: 600,
+        }
+    }
 }
 
 /// Balance plugin configuration (top-level `balance:` section).

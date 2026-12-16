@@ -1,17 +1,8 @@
 //! `cache` stage — cache-first query cache (core `DnsCache` + pipeline
 //! stage).
 //!
-//! Pipeline position: after `groups`, before `rules`.  The stage splits
-//! into two calls driven by the server:
-//!
-//! - [`Cache::lookup`]: `ctx.skip_cache` → `Continue`; fresh hit → build
-//!   response and `Respond` (short-circuits before rules); miss →
-//!   `Continue`.  Expiry is handled by moka's per-entry TTL: expired
-//!   entries are excluded on read and evicted in the background, so a hit
-//!   is always fresh — there is no stale serving.
-//! - [`Cache::write_back`]: after the rules stage fills `ctx.response`, if
-//!   `ctx.action` starts with "forward" but not "forward-cache", and
-//!   `!ctx.skip_cache`, it is written to cache. Cache hits never renew expiry.
+//! Fresh entries answer before rules. Retained positive entries can only
+//! answer after a failed forward; neither kind of hit renews expiry.
 
 use ahash::RandomState;
 use hickory_proto::rr::rdata::svcb::SVCB;
@@ -26,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::config::{CacheConfig, Config};
 use crate::metrics::{Counter, Gauge, MetricsRegistry};
 use crate::plugins::util::{build_response_from_cache, build_servfail, cache_upstream_response};
-use crate::query::{QueryContext, Step};
+use crate::query::{QueryContext, ResponseSource, Step};
 
 // ---------------------------------------------------------------------------
 // Cache core
@@ -66,14 +57,28 @@ pub enum CacheRecord {
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
     pub records: Arc<[CacheRecord]>,
-    /// Insertion time; `expires_at = created_at + entry TTL`.  Used only to
-    /// compute the remaining TTL for responses — expiry/eviction is owned
-    /// by moka's per-entry TTL.
     pub created_at: Instant,
     pub ttl: u32,
+    /// Zero for entries ineligible for fallback, including negative answers.
+    pub stale_secs: u32,
 }
 
 impl CacheEntry {
+    fn lifetime(&self) -> Duration {
+        Duration::from_secs(u64::from(self.ttl) + u64::from(self.stale_secs))
+    }
+
+    fn classify(self, now: Instant) -> CacheResult {
+        let age = now.saturating_duration_since(self.created_at);
+        if age < Duration::from_secs(self.ttl.into()) {
+            CacheResult::Fresh(self)
+        } else if age < self.lifetime() {
+            CacheResult::Stale(self)
+        } else {
+            CacheResult::Miss
+        }
+    }
+
     pub fn action_name(&self) -> &'static str {
         if self.records.is_empty() {
             return "forward-cache-fail";
@@ -89,38 +94,18 @@ impl CacheEntry {
         if keep_ttl {
             return self.ttl;
         }
-        let expires_at = self.created_at + Duration::from_secs(self.ttl as u64);
-        let now = Instant::now();
-        if now >= expires_at {
-            return 0;
-        }
-        (expires_at - now).as_secs() as u32
+        Duration::from_secs(self.ttl.into())
+            .saturating_sub(self.created_at.elapsed())
+            .as_secs() as u32
     }
 }
 
-/// Per-entry TTL policy for moka.  Computes each entry's lifetime from its
-/// `CacheEntry.ttl` (clamped by `min_ttl`/`max_ttl` unless `keep_ttl`).
-/// `expire_after_update` is overridden so a re-insert restarts the full TTL
-/// (the trait default keeps the previous remaining duration instead).
-struct TtlExpiry {
-    min_ttl: Duration,
-    max_ttl: Duration,
-    keep_ttl: bool,
-}
-
-impl TtlExpiry {
-    fn duration_for(&self, value: &CacheEntry) -> Duration {
-        if self.keep_ttl {
-            Duration::from_secs(value.ttl as u64)
-        } else {
-            Duration::from_secs(value.ttl as u64).clamp(self.min_ttl, self.max_ttl)
-        }
-    }
-}
+/// Replacements start a new lifetime rather than inheriting the old deadline.
+struct TtlExpiry;
 
 impl Expiry<CacheKey, CacheEntry> for TtlExpiry {
     fn expire_after_create(&self, _key: &CacheKey, value: &CacheEntry, _created_at: Instant) -> Option<Duration> {
-        Some(self.duration_for(value))
+        Some(value.lifetime())
     }
 
     fn expire_after_update(
@@ -130,12 +115,13 @@ impl Expiry<CacheKey, CacheEntry> for TtlExpiry {
         _updated_at: Instant,
         _duration_until_expiry: Option<Duration>,
     ) -> Option<Duration> {
-        Some(self.duration_for(value))
+        Some(value.lifetime())
     }
 }
 
 pub enum CacheResult {
     Fresh(CacheEntry),
+    Stale(CacheEntry),
     Miss,
 }
 
@@ -145,6 +131,7 @@ pub enum CacheResult {
 pub struct CacheMetrics {
     pub lookup_total: Option<Counter>,
     pub entries: Option<Gauge>,
+    pub stale_served: Option<Counter>,
 }
 
 impl CacheMetrics {
@@ -152,6 +139,11 @@ impl CacheMetrics {
     pub fn register(registry: &MetricsRegistry) -> Self {
         Self {
             lookup_total: Some(registry.counter("rsdns_cache_lookup_total", "Cache lookups", &["result"])),
+            stale_served: Some(registry.counter(
+                "rsdns_cache_stale_served_total",
+                "Stale answers served after upstream failure",
+                &[],
+            )),
             entries: Some(registry.gauge("rsdns_cache_entries", "Current cache entries", &[])),
         }
     }
@@ -160,7 +152,10 @@ impl CacheMetrics {
 #[derive(Clone)]
 pub struct DnsCache {
     inner: MokaCache<CacheKey, CacheEntry, RandomState>,
-    pub keep_ttl: bool,
+    min_ttl: u32,
+    max_ttl: u32,
+    keep_ttl: bool,
+    stale: u32,
     metrics: Arc<std::sync::OnceLock<CacheMetrics>>,
 }
 
@@ -169,19 +164,16 @@ impl DnsCache {
     /// stage's `register_metrics`).
     pub fn new_metric(size: usize, min_ttl: u32, max_ttl: u32, keep_ttl: bool) -> Self {
         let metrics: Arc<std::sync::OnceLock<CacheMetrics>> = Arc::new(std::sync::OnceLock::new());
-        let min_ttl = Duration::from_secs(min_ttl as u64);
-        let max_ttl = Duration::from_secs(max_ttl as u64);
         let cache = MokaCache::builder()
             .max_capacity(size as u64)
-            .expire_after(TtlExpiry {
-                min_ttl,
-                max_ttl,
-                keep_ttl,
-            })
+            .expire_after(TtlExpiry)
             .build_with_hasher(RandomState::new());
         Self {
             inner: cache,
+            min_ttl,
+            max_ttl,
             keep_ttl,
+            stale: 0,
             metrics,
         }
     }
@@ -197,16 +189,15 @@ impl DnsCache {
     }
 
     pub async fn get_cached(&self, key: &CacheKey) -> CacheResult {
-        // moka excludes expired entries on read, so a hit is always fresh.
-        let result = if let Some(entry) = self.inner.get(key).await {
-            CacheResult::Fresh(entry)
-        } else {
-            CacheResult::Miss
+        let result = match self.inner.get(key).await {
+            Some(entry) => entry.classify(Instant::now()),
+            None => CacheResult::Miss,
         };
 
         if let Some(m) = self.metrics.get() {
             let label = match &result {
                 CacheResult::Fresh(_) => "fresh",
+                CacheResult::Stale(_) => "stale",
                 CacheResult::Miss => "miss",
             };
             if let Some(c) = &m.lookup_total {
@@ -216,11 +207,23 @@ impl DnsCache {
         result
     }
 
-    pub async fn put(&self, key: CacheKey, records: Vec<CacheRecord>, ttl: u32) {
+    pub async fn put(&self, key: CacheKey, records: Vec<CacheRecord>, ttl: u32, allow_stale: bool) {
+        let ttl = if self.keep_ttl {
+            ttl
+        } else {
+            ttl.clamp(self.min_ttl, self.max_ttl)
+        };
+        let positive = !matches!(records.first(), None | Some(CacheRecord::NxDomain | CacheRecord::NoData));
+        let stale_secs = if allow_stale && positive && ttl > 0 {
+            self.stale
+        } else {
+            0
+        };
         let entry = CacheEntry {
             records: records.into(),
             created_at: Instant::now(),
             ttl,
+            stale_secs,
         };
         self.inner.insert(key, entry).await;
         if let Some(m) = self.metrics.get() {
@@ -236,18 +239,28 @@ impl DnsCache {
 // ---------------------------------------------------------------------------
 
 /// Builds the cache stage from the `cache:` config section (or the default).
-pub fn init(config: &Config, registry: &MetricsRegistry) -> Cache {
-    let raw = config.plugin_sections.get("cache").cloned().unwrap_or_default();
-    let cfg: CacheConfig = serde_yaml::from_value(raw).unwrap_or_default();
-    let cache = DnsCache::new_metric(
-        cfg.size.unwrap_or(4096),
-        cfg.min_ttl.unwrap_or(60),
-        cfg.max_ttl.unwrap_or(3600),
-        cfg.keep_ttl.unwrap_or(false),
-    );
-    let metrics = CacheMetrics::register(registry);
-    cache.attach_metrics(metrics);
-    Cache { cache }
+pub fn init(config: &Config, registry: &MetricsRegistry) -> std::io::Result<Cache> {
+    let cfg: CacheConfig = config
+        .plugin_sections
+        .get("cache")
+        .cloned()
+        .map(serde_yaml::from_value)
+        .transpose()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("cache: {e}")))?
+        .unwrap_or_default();
+    let min = cfg.min_ttl.unwrap_or(60);
+    let max = cfg.max_ttl.unwrap_or(3600);
+    let keep = cfg.keep_ttl.unwrap_or(false);
+    if !keep && min > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cache.min_ttl exceeds max_ttl",
+        ));
+    }
+    let mut cache = DnsCache::new_metric(cfg.size.unwrap_or(4096), min, max, keep);
+    cache.stale = cfg.stale;
+    cache.attach_metrics(CacheMetrics::register(registry));
+    Ok(Cache { cache })
 }
 
 /// The cache stage.
@@ -256,48 +269,43 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Cache-first lookup.  Returns `Respond` when a fresh cached entry
-    /// answers; `Continue` on miss.  Expired entries are excluded by moka
-    /// on read, so there is no stale serving.
+    /// Re-read after a group failure: the old answer may have expired or been refreshed.
     pub async fn lookup(&self, ctx: &mut QueryContext) -> Step {
-        if ctx.skip_cache {
+        let fallback = ctx.source == ResponseSource::ForwardError;
+        if ctx.skip_cache || (fallback && (self.cache.stale == 0 || ctx.dnssec_requested())) {
             return Step::Continue;
         }
-
-        match self.cache.get_cached(&ctx.key).await {
-            CacheResult::Fresh(entry) => {
-                let action = entry.action_name();
-                match build_response_from_cache(&ctx.msg, &entry, self.cache.keep_ttl) {
-                    Ok(resp) => {
-                        ctx.response = Some(resp);
-                        ctx.action = action.into();
-                        Step::Respond
-                    }
-                    Err(e) => {
-                        warn!("building cache response for {} failed: {}", ctx.name(), e);
-                        ctx.response = Some(build_servfail(&ctx.msg));
-                        ctx.action = action.into();
-                        Step::Respond
+        let (entry, source) = match self.cache.get_cached(&ctx.key).await {
+            CacheResult::Fresh(entry) => (entry, ResponseSource::Cache),
+            CacheResult::Stale(entry) if fallback => (entry, ResponseSource::Stale),
+            _ => return Step::Continue,
+        };
+        let stale = source == ResponseSource::Stale;
+        match build_response_from_cache(&ctx.msg, &entry, self.cache.keep_ttl && !stale) {
+            Ok(resp) => {
+                ctx.response = Some(resp);
+                ctx.source = source;
+                ctx.action = if stale { "cache-stale" } else { entry.action_name() }.into();
+                if stale {
+                    if let Some(counter) = self.cache.metrics.get().and_then(|m| m.stale_served.as_ref()) {
+                        counter.inc();
                     }
                 }
             }
-            CacheResult::Miss => Step::Continue,
+            Err(e) => {
+                warn!("building cache response for {} failed: {}", ctx.name(), e);
+                ctx.response = Some(build_servfail(&ctx.msg));
+            }
         }
+        Step::Respond
     }
 
-    /// Writes an upstream response back into the cache (positive records +
-    /// NXDOMAIN negative), unless `ctx.skip_cache` was set or the response
-    /// did not come from upstream.
     pub async fn write_back(&self, ctx: &QueryContext) {
-        if ctx.skip_cache {
+        if ctx.skip_cache || ctx.source != ResponseSource::Forward {
             return;
         }
         if let Some(response) = ctx.response.as_ref() {
-            if ctx.action.starts_with("forward") && !ctx.action.starts_with("forward-cache") {
-                // rules 的 ttl 覆盖已应用在 response 上。
-                let rewrite_ttl = None;
-                cache_upstream_response(&self.cache, &ctx.key, response, rewrite_ttl).await;
-            }
+            cache_upstream_response(&self.cache, &ctx.key, response, !ctx.dnssec_requested()).await;
         }
     }
 }
@@ -312,12 +320,145 @@ mod tests {
     use std::str::FromStr;
     use std::time::Duration;
 
+    #[test]
+    fn stale_config_requires_unsigned_seconds() {
+        for value in ["-1", "1.5", "'300'", "5m", "4294967296"] {
+            let config = Config::from_yaml_str(&format!("cache: {{stale: {value}}}")).unwrap();
+            assert!(init(&config, &MetricsRegistry::new()).is_err(), "{value}");
+        }
+        let config = Config::from_yaml_str(r#"{"cache":{"stale":300}}"#).unwrap();
+        assert_eq!(init(&config, &MetricsRegistry::new()).unwrap().cache.stale, 300);
+    }
+
+    #[test]
+    fn stale_defaults_to_ten_minutes() {
+        let partial: CacheConfig = serde_yaml::from_str("size: 100").unwrap();
+        assert_eq!(partial.stale, 600);
+        assert_eq!(init(&Config::default(), &MetricsRegistry::new()).unwrap().cache.stale, 600);
+    }
+
+    #[test]
+    fn explicit_zero_disables_stale() {
+        let config = Config::from_yaml_str("cache: {stale: 0}").unwrap();
+        assert_eq!(init(&config, &MetricsRegistry::new()).unwrap().cache.stale, 0);
+    }
+
+    #[tokio::test]
+    async fn only_complete_positive_forward_answers_can_be_retained() {
+        use hickory_proto::op::ResponseCode;
+        let config = Config::from_yaml_str("cache: {stale: 60}").unwrap();
+        let stage = init(&config, &MetricsRegistry::new()).unwrap();
+        let key = CacheKey::new("test.example", RecordType::A);
+        let msg = crate::plugins::util::make_query_msg(&key.name, key.qtype).unwrap();
+        let mut response =
+            crate::plugins::util::build_hosts_response(&msg, &key.name, key.qtype, &[Ipv4Addr::LOCALHOST.into()])
+                .unwrap();
+        let mut ctx = QueryContext::new(msg, key.clone(), "127.0.0.1:1".parse().unwrap(), "udp", Instant::now(), 0);
+        ctx.source = ResponseSource::Forward;
+        for (rcode, truncated) in [(ResponseCode::FormErr, false), (ResponseCode::NoError, true)] {
+            response.metadata.response_code = rcode;
+            response.metadata.truncation = truncated;
+            ctx.response = Some(response.clone());
+            stage.write_back(&ctx).await;
+            assert!(stage.cache.inner.get(&key).await.is_none());
+        }
+        response.metadata.truncation = false;
+        ctx.response = Some(response);
+        for (cd, dnssec_ok, expected) in [(true, false, 0), (false, true, 0), (false, false, 60)] {
+            ctx.msg.metadata.checking_disabled = cd;
+            ctx.msg.edns.get_or_insert_default().set_dnssec_ok(dnssec_ok);
+            stage.write_back(&ctx).await;
+            assert_eq!(stage.cache.inner.get(&key).await.unwrap().stale_secs, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_boundaries_follow_effective_ttl() {
+        let key = CacheKey::new("ttl.test", RecordType::A);
+        let ip = CacheRecord::A(Ipv4Addr::LOCALHOST);
+        for (keep, ttl, effective) in [(false, 1, 5), (false, 20, 10), (true, 20, 20)] {
+            let mut cache = DnsCache::new_metric(10, 5, 10, keep);
+            cache.stale = 3;
+            for (record, eligible) in [
+                (ip.clone(), true),
+                (CacheRecord::NxDomain, false),
+                (CacheRecord::NoData, false),
+            ] {
+                cache.put(key.clone(), vec![record], ttl, true).await;
+                let entry = cache.inner.get(&key).await.unwrap();
+                let end = entry.created_at + Duration::from_secs(effective);
+                assert!(matches!(
+                    entry.clone().classify(end - Duration::from_nanos(1)),
+                    CacheResult::Fresh(_)
+                ));
+                assert_eq!(matches!(entry.clone().classify(end), CacheResult::Stale(_)), eligible);
+                assert!(matches!(entry.classify(end + Duration::from_secs(3)), CacheResult::Miss));
+            }
+        }
+        let mut cache = DnsCache::new_metric(10, 0, 10, false);
+        cache.stale = 3;
+        cache.put(key.clone(), vec![ip], 0, true).await;
+        assert!(matches!(cache.get_cached(&key).await, CacheResult::Miss));
+    }
+
+    #[tokio::test]
+    async fn stale_fallback_rechecks_entry_and_never_renews_it() {
+        let metrics = MetricsRegistry::new();
+        let config = Config::from_yaml_str("cache: {keep_ttl: true, stale: 60}").unwrap();
+        let stage = init(&config, &metrics).unwrap();
+        let key = CacheKey::new("stale.test", RecordType::A);
+        let msg = crate::plugins::util::make_query_msg(&key.name, key.qtype).unwrap();
+        let mut ctx = QueryContext::new(msg, key.clone(), "127.0.0.1:1".parse().unwrap(), "udp", Instant::now(), 0);
+        let created_at = Instant::now() - Duration::from_secs(2);
+        stage
+            .cache
+            .inner
+            .insert(
+                key.clone(),
+                CacheEntry {
+                    records: vec![CacheRecord::A(Ipv4Addr::LOCALHOST)].into(),
+                    created_at,
+                    ttl: 1,
+                    stale_secs: 60,
+                },
+            )
+            .await;
+        assert_eq!(stage.lookup(&mut ctx).await, Step::Continue);
+        ctx.source = ResponseSource::ForwardError;
+        ctx.skip_cache = true;
+        assert_eq!(stage.lookup(&mut ctx).await, Step::Continue);
+        ctx.skip_cache = false;
+        ctx.msg.metadata.checking_disabled = true;
+        assert_eq!(stage.lookup(&mut ctx).await, Step::Continue);
+        ctx.msg.metadata.checking_disabled = false;
+        ctx.msg.edns.get_or_insert_default().set_dnssec_ok(true);
+        assert_eq!(stage.lookup(&mut ctx).await, Step::Continue);
+        ctx.msg.edns = None;
+        assert_eq!(stage.lookup(&mut ctx).await, Step::Respond);
+        assert_eq!(ctx.action, "cache-stale");
+        assert_eq!(ctx.response.as_ref().unwrap().answers[0].ttl, 0);
+        stage.write_back(&ctx).await;
+        assert_eq!(stage.cache.inner.get(&key).await.unwrap().created_at, created_at);
+        let text = metrics.encode_text();
+        assert!(text.contains("rsdns_cache_stale_served_total 1"));
+        assert!(text.contains("rsdns_cache_lookup_total{result=\"stale\"} 2"));
+
+        ctx.source = ResponseSource::ForwardError;
+        stage
+            .cache
+            .put(key, vec![CacheRecord::A(Ipv4Addr::LOCALHOST)], 30, true)
+            .await;
+        assert_eq!(stage.lookup(&mut ctx).await, Step::Respond);
+        assert_eq!(ctx.source, ResponseSource::Cache);
+        assert_eq!(ctx.response.unwrap().answers[0].ttl, 30);
+    }
+
     #[tokio::test]
     async fn test_cache_fresh() {
         let cache = DnsCache::new_metric(10, 60, 3600, false);
         let key = CacheKey::new("example.com", RecordType::A);
         let records = vec![CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4))];
-        cache.put(key.clone(), records.clone(), 300).await;
+        cache.put(key.clone(), records.clone(), 300, true).await;
 
         let result = cache.get_cached(&key).await;
         assert!(matches!(result, CacheResult::Fresh(_)));
@@ -329,7 +470,7 @@ mod tests {
         let cache = DnsCache::new_metric(10, 0, 1, false);
         let key = CacheKey::new("expire.com", RecordType::A);
         cache
-            .put(key.clone(), vec![CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4))], 1)
+            .put(key.clone(), vec![CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4))], 1, true)
             .await;
 
         let result = cache.get_cached(&key).await;
@@ -345,11 +486,11 @@ mod tests {
         let cache = DnsCache::new_metric(10, 0, 3600, false);
         let key = CacheKey::new("refresh.com", RecordType::A);
         cache
-            .put(key.clone(), vec![CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4))], 1)
+            .put(key.clone(), vec![CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4))], 1, true)
             .await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         cache
-            .put(key.clone(), vec![CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4))], 1)
+            .put(key.clone(), vec![CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4))], 1, true)
             .await;
         // 重新插入后仍应命中，且剩余 TTL 接近 1s（而非只剩 0.5s）。
         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -372,7 +513,7 @@ mod tests {
     async fn test_cache_empty_entry() {
         let cache = DnsCache::new_metric(10, 60, 3600, false);
         let key = CacheKey::new("block.test", RecordType::A);
-        cache.put(key.clone(), vec![], 300).await;
+        cache.put(key.clone(), vec![], 300, true).await;
         let result = cache.get_cached(&key).await;
         assert!(matches!(result, CacheResult::Fresh(_)));
     }
@@ -381,7 +522,7 @@ mod tests {
     async fn test_cache_nodata_action_name() {
         let cache = DnsCache::new_metric(10, 60, 3600, false);
         let key = CacheKey::new("nodata.test", RecordType::A);
-        cache.put(key.clone(), vec![CacheRecord::NoData], 300).await;
+        cache.put(key.clone(), vec![CacheRecord::NoData], 300, true).await;
         if let CacheResult::Fresh(entry) = cache.get_cached(&key).await {
             assert_eq!(entry.action_name(), "forward-cache-nodata");
         } else {
@@ -394,7 +535,7 @@ mod tests {
         let cache = DnsCache::new_metric(10, 0, 3600, false);
         let key = CacheKey::new("ttl.test", RecordType::A);
         let records = vec![CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4))];
-        cache.put(key.clone(), records, 5).await;
+        cache.put(key.clone(), records, 5, true).await;
         tokio::time::sleep(Duration::from_millis(1100)).await;
 
         if let CacheResult::Fresh(entry) = cache.get_cached(&key).await {
@@ -410,7 +551,7 @@ mod tests {
         let cache = DnsCache::new_metric(10, 0, 3600, true);
         let key = CacheKey::new("keepttl.test", RecordType::A);
         let records = vec![CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4))];
-        cache.put(key.clone(), records, 5).await;
+        cache.put(key.clone(), records, 5, true).await;
         tokio::time::sleep(Duration::from_millis(1100)).await;
 
         if let CacheResult::Fresh(entry) = cache.get_cached(&key).await {
@@ -433,7 +574,7 @@ mod tests {
                     cache: DnsCache::new_metric(10, 120, 3600, keep_ttl),
                 };
                 let key = CacheKey::new("hit.test", RecordType::A);
-                stage.cache.put(key.clone(), vec![record], 300).await;
+                stage.cache.put(key.clone(), vec![record], 300, true).await;
                 let CacheResult::Fresh(original) = stage.cache.get_cached(&key).await else {
                     panic!("expected initial cache entry");
                 };
@@ -466,7 +607,7 @@ mod tests {
         let key = CacheKey::new("hit.test", RecordType::A);
         stage
             .cache
-            .put(key.clone(), vec![CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4))], 300)
+            .put(key.clone(), vec![CacheRecord::A(Ipv4Addr::new(1, 2, 3, 4))], 300, true)
             .await;
         for skip_balance in [false, true] {
             let mut ctx = QueryContext::new(
@@ -484,7 +625,7 @@ mod tests {
             ctx.skip_cache = true;
             assert!(!stage.lookup(&mut ctx).await.is_respond());
             assert!(ctx.response.is_none());
-            ctx.action = "forward(default)".into();
+            ctx.source = ResponseSource::Forward;
             ctx.key = CacheKey::new(format!("uncached-{skip_balance}.test"), RecordType::A);
             ctx.response = Some(
                 crate::plugins::util::build_hosts_response(

@@ -39,7 +39,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::plugins::cache::CacheKey;
 use crate::plugins::util::build_servfail;
 use crate::plugins::{balance, cache, cloudflare, groups, hosts, logs, rules};
-use crate::query::{QueryContext, Step};
+use crate::query::{QueryContext, ResponseSource, Step};
 
 const MAX_DNS_SIZE: usize = 4096;
 const MAX_REQUEST_SIZE: usize = u16::MAX as usize;
@@ -554,9 +554,7 @@ impl DnsServer {
 
     /// Runs the fixed pipeline: logs → hosts → groups → cache → rules,
     /// then writes the upstream response back to cache and serializes the
-    /// response.  Cache hits are always fresh (moka evicts expired entries
-    /// on read), so a cache hit short-circuits and a miss continues to the
-    /// rules stage.
+    /// response. Only fresh hits short-circuit the rules stage.
     async fn handle_query(&self, data: &[u8], client_addr: SocketAddr, proto: &'static str) -> io::Result<Vec<u8>> {
         let start = Instant::now();
         self.metrics.queries_total.with_label_values(&[proto]).inc();
@@ -589,12 +587,11 @@ impl DnsServer {
         // Fixed pipeline.  Stage order is intentional:
         //   hosts   (static overrides, may short-circuit)
         //   groups  (resolve group, sets skip_cache — never short-circuits)
-        //   cache   (cache-first lookup; fresh short-circuits, miss
-        //            continues — expired entries are evicted by moka)
+        //   cache   (fresh short-circuits; stale and miss continue)
         //   rules   (routing rules, terminal: block/cname/forward/nxdomain)
         // Upstream is queried directly by the rules stage via its own
         // `Arc<Upstreams>`.
-        let mut step = if self.pipeline.hosts.handle(&mut ctx).is_respond() {
+        let step = if self.pipeline.hosts.handle(&mut ctx).is_respond() {
             Step::Respond
         } else {
             self.pipeline.groups.handle(&mut ctx);
@@ -602,9 +599,11 @@ impl DnsServer {
         };
 
         if !step.is_respond() {
-            step = self.pipeline.rules.handle(&mut ctx).await;
+            self.pipeline.rules.handle(&mut ctx).await;
+            if ctx.source == ResponseSource::ForwardError {
+                self.pipeline.cache.lookup(&mut ctx).await;
+            }
         }
-        let _ = step;
 
         // Fallback: pipeline exhausted without a response → SERVFAIL.
         if ctx.response.is_none() {
@@ -617,6 +616,20 @@ impl DnsServer {
 
         // balance is a post-pass; only the matched group may bypass it.
         self.pipeline.balance.handle(&mut ctx).await;
+        if ctx.source == ResponseSource::Stale {
+            if let Some(resp) = ctx.response.as_mut() {
+                // Template substitution can reintroduce positive TTLs. EDNS is separate.
+                resp.metadata.authentic_data = false;
+                for rr in resp
+                    .answers
+                    .iter_mut()
+                    .chain(&mut resp.authorities)
+                    .chain(&mut resp.additionals)
+                {
+                    rr.ttl = 0;
+                }
+            }
+        }
 
         // hosts 别名无 IP 分支：解析目标被改写为原域名，最终应答按客户端
         // 查询名（original_name）呈现 —— 恢复 question 与 answer owner。
@@ -886,7 +899,7 @@ mod tests {
         let logs = logs::init(&config, &metrics).await.unwrap();
         let hosts = hosts::init(&config, &metrics);
         let groups = groups::init(&config, &metrics);
-        let cache = cache::init(&config, &metrics);
+        let cache = cache::init(&config, &metrics).unwrap();
         let balance = balance::init(&config);
         let mut cloudflare = cloudflare::init(&config);
         let upstreams = upstream::init(&config, &metrics, &hosts, &balance).await.unwrap();
@@ -904,6 +917,58 @@ mod tests {
             },
             ServerMetrics::new(&metrics),
         ))
+    }
+
+    #[tokio::test]
+    async fn stale_only_on_group_failure_until_negative_refresh() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server = test_server_config(&format!(
+            "cache: {{keep_ttl: true, stale: 60}}\nupstreams:\n  - name: local\n    servers: [{{address: {addr}}}]\nrules:\n  - match: '*'\n    action: {{type: forward, upstream: local}}\n"
+        )).await;
+        let responder = async {
+            let mut buf = [0; 512];
+            for code in [
+                ResponseCode::NoError,
+                ResponseCode::ServFail,
+                ResponseCode::Refused,
+                ResponseCode::NXDomain,
+            ] {
+                let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let mut resp = Message::from_vec(&buf[..len]).unwrap().into_response();
+                resp.metadata.response_code = code;
+                if code == ResponseCode::NoError {
+                    resp.answers.push(hickory_proto::rr::Record::from_rdata(
+                        resp.queries[0].name().clone(),
+                        1,
+                        hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A::new(192, 0, 2, 1)),
+                    ));
+                }
+                socket.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
+            }
+        };
+        let queries = async {
+            let wire = test_query("stale.example");
+            let client = "127.0.0.1:1".parse().unwrap();
+            let query =
+                || async { Message::from_vec(&server.handle_query(&wire, client, "udp").await.unwrap()).unwrap() };
+            let first = query().await;
+            assert_eq!(first.answers[0].ttl, 1);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            for _ in 0..2 {
+                let stale = query().await;
+                assert_eq!(stale.metadata.response_code, ResponseCode::NoError);
+                assert!(!stale.metadata.authentic_data);
+                assert_eq!(stale.answers[0].ttl, 0);
+                assert_eq!(stale.answers[0].data, first.answers[0].data);
+            }
+            for _ in 0..2 {
+                assert_eq!(query().await.metadata.response_code, ResponseCode::NXDomain);
+            }
+        };
+        timeout(IO_TIMEOUT, async { tokio::join!(responder, queries) })
+            .await
+            .unwrap();
     }
 
     async fn check_cloudflare_postpass(source: &str, options: &str, expected: &[&str]) {
@@ -950,6 +1015,7 @@ mod tests {
                         RData::A(A("104.16.0.1".parse().unwrap()))));
                     ctx.response = Some(response);
                     ctx.action = "forward".into();
+                    ctx.source = ResponseSource::Forward;
                     server.pipeline.cache.write_back(&ctx).await;
                 }
                 for _ in 0..2 {

@@ -101,6 +101,7 @@ cache:
   min_ttl: 60                      # clamp TTL lower bound (seconds)
   max_ttl: 3600                    # clamp TTL upper bound (seconds)
   keep_ttl: false                  # global default: clamp TTL
+  stale: 600                       # seconds after expiry; serve positive answers with TTL 0 only on group failure (default 600; 0: off)
 
 
 # Hosts: suffix-matched static IP mapping (supports file: prefix and wildcard).

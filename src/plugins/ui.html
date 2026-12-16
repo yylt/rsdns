@@ -233,8 +233,10 @@ const MODULES = [
     title: "缓存",
     color: "var(--cache)",
     items: [
-      { name: "rsdns_cache_entries", label: "缓存条目", fmt: fmtInt, desc: "当前缓存记录数" },
-      { name: "rsdns_cache_lookup_total", match: { result: "fresh" }, label: "命中", fmt: fmtCount, desc: "缓存命中次数" },
+      { name: "rsdns_cache_entries", label: "缓存条目", fmt: fmtInt, desc: "当前缓存条目数，含仍保留的过期条目" },
+      { name: "rsdns_cache_lookup_total", match: { result: "fresh" }, label: "有效命中", fmt: fmtCount, desc: "命中未过期缓存的次数" },
+      { name: "rsdns_cache_lookup_total", match: { result: "stale" }, label: "过期命中", fmt: fmtCount, desc: "查到过期条目的次数，不代表已返回旧答案" },
+      { name: "rsdns_cache_stale_served_total", label: "过期回退", fmt: fmtCount, desc: "上游组失败后实际返回过期答案的次数" },
       { name: "rsdns_cache_lookup_total", match: { result: "miss" }, label: "未命中", fmt: fmtCount, desc: "缓存未命中次数" },
     ],
   },

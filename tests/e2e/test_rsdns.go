@@ -46,6 +46,7 @@ cache:
   size: 4096
   min_ttl: 0
   max_ttl: 3600
+  stale: 600
 hosts:
   - "0.0.0.0 rsdns-test-blocked.example.com"
 rules:
@@ -79,6 +80,7 @@ cache:
   size: 4096
   min_ttl: 0
   max_ttl: 3600
+  stale: 600
 hosts:
   - "0.0.0.0 rsdns-test-blocked.example.com"
 rules:
@@ -169,6 +171,7 @@ cache:
   size: 4096
   min_ttl: 0
   max_ttl: 3600
+  stale: 0
 hosts: []
 rules:
   - match: group:test

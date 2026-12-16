@@ -308,7 +308,7 @@ impl Cloudflare {
     /// Skipped for DNSSEC queries (DO/CD) because replacing answer sets
     /// would break RRSIG coverage, and for the template domains themselves.
     async fn apply_cloudflare(&self, ctx: &mut QueryContext, cf: &Templates) {
-        if ctx.msg.metadata.checking_disabled || ctx.msg.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok) {
+        if ctx.dnssec_requested() {
             return;
         }
         let qtype = ctx.qtype();
@@ -394,10 +394,10 @@ impl Cloudflare {
                 return None;
             }
         };
-        cache_upstream_response(cache, &key, &resp, None).await;
+        cache_upstream_response(cache, &key, &resp, false).await;
         match cache.get_cached(&key).await {
             CacheResult::Fresh(entry) => has_record_type(&entry.records, rtype).then(|| entry.records.clone()),
-            CacheResult::Miss => None,
+            CacheResult::Stale(_) | CacheResult::Miss => None,
         }
     }
 
@@ -627,6 +627,7 @@ mod tests {
                 first.cache_key(RecordType::A),
                 vec![CacheRecord::A(Ipv4Addr::new(1, 1, 1, 1))],
                 60,
+                false,
             )
             .await;
         assert!(matches!(
@@ -672,6 +673,7 @@ mod tests {
                 template.cache_key(RecordType::A),
                 vec![CacheRecord::A("192.0.2.1".parse().unwrap())],
                 300,
+                false,
             )
             .await;
         cache
@@ -679,6 +681,7 @@ mod tests {
                 template.cache_key(RecordType::AAAA),
                 vec![CacheRecord::Aaaa("2001:db8::1".parse().unwrap())],
                 300,
+                false,
             )
             .await;
         let https = https_rec("template.example", 300, None, None, true);
@@ -686,7 +689,12 @@ mod tests {
             panic!("HTTPS template")
         };
         cache
-            .put(template.cache_key(RecordType::HTTPS), vec![CacheRecord::Https(https.0)], 300)
+            .put(
+                template.cache_key(RecordType::HTTPS),
+                vec![CacheRecord::Https(https.0)],
+                300,
+                false,
+            )
             .await;
 
         for (rtype, original) in [
