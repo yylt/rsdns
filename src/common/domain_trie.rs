@@ -5,6 +5,7 @@ pub type TagId = u32;
 
 pub struct DomainSuffixTrieBuilder {
     items: BTreeMap<Vec<u8>, TagId>,
+    has_wildcards: bool,
     tag_to_id: HashMap<Box<str>, TagId>,
     id_to_tag: Vec<Box<str>>,
 }
@@ -19,6 +20,7 @@ impl DomainSuffixTrieBuilder {
     pub fn new() -> Self {
         Self {
             items: BTreeMap::new(),
+            has_wildcards: false,
             tag_to_id: HashMap::new(),
             id_to_tag: Vec::new(),
         }
@@ -51,6 +53,15 @@ impl DomainSuffixTrieBuilder {
         self.items.insert(reversed_bytes, tag_id);
     }
 
+    /// `*.example.com` 存为 `com.example.`，末尾分隔符要求至少还有一层子域。
+    pub fn insert_subdomains(&mut self, suffix: &str, tag: &str) {
+        let mut key = Self::reverse_domain_bytes(suffix);
+        key.push(b'.');
+        let id = self.intern_tag(tag);
+        self.items.insert(key, id);
+        self.has_wildcards = true;
+    }
+
     fn intern_tag(&mut self, tag: &str) -> TagId {
         if let Some(&id) = self.tag_to_id.get(tag) {
             return id;
@@ -73,6 +84,7 @@ impl DomainSuffixTrieBuilder {
 
         Ok(DomainSuffixTrie {
             map: Map::new(map_data)?,
+            has_wildcards: self.has_wildcards,
             id_to_tag: self.id_to_tag.into_boxed_slice(),
         })
     }
@@ -82,6 +94,7 @@ impl DomainSuffixTrieBuilder {
 pub struct DomainSuffixTrie {
     // 核心 FST 存储
     map: Map<Vec<u8>>,
+    has_wildcards: bool,
     // 标签索引表
     id_to_tag: Box<[Box<str>]>,
 }
@@ -97,6 +110,7 @@ impl DomainSuffixTrie {
         let empty_map = Map::default();
         Self {
             map: empty_map,
+            has_wildcards: false,
             id_to_tag: Box::new([]),
         }
     }
@@ -109,19 +123,7 @@ impl DomainSuffixTrie {
 
         let rev_labels: Vec<&str> = domain.rsplit('.').collect();
         let rev_domain = rev_labels.join(".");
-        let rev_bytes = rev_domain.as_bytes();
-
-        let mut last_match = None;
-
-        // 扫描前缀匹配
-        for i in 0..rev_bytes.len() {
-            if i == rev_bytes.len() - 1 || rev_bytes[i + 1] == b'.' {
-                if let Some(id) = self.map.get(&rev_bytes[..=i]) {
-                    last_match = Some(id);
-                }
-            }
-        }
-        last_match.and_then(|id| self.id_to_tag.get(id as usize).map(|s| s.as_ref()))
+        self.lookup_reversed(rev_domain.as_bytes())
     }
 
     pub fn lookup(&self, domain: &str) -> Option<&str> {
@@ -151,11 +153,17 @@ impl DomainSuffixTrie {
             pos = end;
         }
 
-        let search_target = &buf[..pos];
+        self.lookup_reversed(&buf[..pos])
+    }
+
+    fn lookup_reversed(&self, search_target: &[u8]) -> Option<&str> {
         let mut last_match = None;
 
         for i in 0..search_target.len() {
-            if i == search_target.len() - 1 || search_target[i + 1] == b'.' {
+            if i == search_target.len() - 1
+                || search_target[i + 1] == b'.'
+                || (self.has_wildcards && search_target[i] == b'.')
+            {
                 if let Some(id) = self.map.get(&search_target[..=i]) {
                     last_match = Some(id);
                 }

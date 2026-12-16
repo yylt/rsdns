@@ -920,6 +920,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wildcard_alias_shares_cache_per_type_and_restores_names() {
+        use hickory_proto::rr::{
+            rdata::{A, AAAA},
+            RData, Record,
+        };
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server = test_server_config(&format!(
+            "hosts: ['example.com *.example.com']\ncache: {{size: 64}}\nupstreams:\n  - name: local\n    servers: [{{address: {addr}}}]\nrules:\n  - match: '*'\n    action: {{type: forward, upstream: local}}\n"
+        )).await;
+        let client = "127.0.0.1:1".parse().unwrap();
+        for (qtype, data) in [
+            (RecordType::A, RData::A(A::new(192, 0, 2, 1))),
+            (RecordType::AAAA, RData::AAAA(AAAA(std::net::Ipv6Addr::LOCALHOST))),
+        ] {
+            let responder = async {
+                let mut buf = [0; 512];
+                let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let mut resp = Message::from_vec(&buf[..len]).unwrap().into_response();
+                let q = &resp.queries[0];
+                assert_eq!(q.name().to_utf8(), "example.com.");
+                assert_eq!(q.query_type(), qtype);
+                resp.answers
+                    .push(Record::from_rdata(q.name().clone(), 60, data.clone()));
+                socket.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
+            };
+            let queries = async {
+                for name in ["a.example.com.", "b.example.com.", "example.com.", "x.a.example.com."] {
+                    let wire = make_query_msg(name, qtype).unwrap().to_vec().unwrap();
+                    let resp = Message::from_vec(&server.handle_query(&wire, client, "udp").await.unwrap()).unwrap();
+                    assert_eq!(resp.queries[0].name().to_utf8(), name);
+                    assert_eq!(resp.answers[0].name.to_utf8(), name);
+                    assert_eq!(resp.answers[0].data, data);
+                }
+            };
+            timeout(IO_TIMEOUT, async { tokio::join!(responder, queries) })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn stale_only_on_group_failure_until_negative_refresh() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
