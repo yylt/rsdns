@@ -129,27 +129,19 @@ pub(crate) async fn cache_upstream_response(
     cache: &DnsCache,
     cache_key: &CacheKey,
     response: &Message,
-    rewrite_ttl: Option<u32>,
+    allow_stale: bool,
 ) {
-    if let Some(records) = extract_cache_records(response) {
-        let ttl = extract_min_ttl(response);
-        let final_ttl = rewrite_ttl.unwrap_or(ttl);
-        cache.put(cache_key.clone(), records, final_ttl).await;
+    if response.metadata.truncation {
         return;
     }
-
-    let rcode = response.metadata.response_code;
-    let negative_record = match rcode {
-        ResponseCode::NXDomain => Some(CacheRecord::NxDomain),
-        ResponseCode::NoError => Some(CacheRecord::NoData),
-        _ => None,
+    let records = match response.metadata.response_code {
+        ResponseCode::NXDomain => vec![CacheRecord::NxDomain],
+        ResponseCode::NoError => extract_cache_records(response).unwrap_or_else(|| vec![CacheRecord::NoData]),
+        _ => return,
     };
-
-    if let Some(record) = negative_record {
-        let ttl = extract_min_ttl(response);
-        let final_ttl = rewrite_ttl.unwrap_or(ttl);
-        cache.put(cache_key.clone(), vec![record], final_ttl).await;
-    }
+    cache
+        .put(cache_key.clone(), records, extract_min_ttl(response), allow_stale)
+        .await;
 }
 
 /// Builds a response from a cache entry, decrementing TTLs.
@@ -422,6 +414,7 @@ mod tests {
                 records: vec![CacheRecord::Txt(parts.clone())].into(),
                 created_at: std::time::Instant::now(),
                 ttl: 300,
+                stale_secs: 0,
             };
             let result = build_response_from_cache(&msg, &entry, true);
             if valid {
@@ -447,7 +440,7 @@ mod tests {
         let mut resp = make_query_msg("nodata.example.com", RecordType::A).unwrap();
         resp.metadata.response_code = ResponseCode::NoError;
 
-        cache_upstream_response(&cache, &key, &resp, None).await;
+        cache_upstream_response(&cache, &key, &resp, false).await;
 
         if let CacheResult::Fresh(entry) = cache.get_cached(&key).await {
             assert_eq!(entry.records.len(), 1);
@@ -473,7 +466,7 @@ mod tests {
             let mut resp = make_query_msg(name, qtype).unwrap();
             resp.metadata.response_code = ResponseCode::NoError;
 
-            cache_upstream_response(&cache, &key, &resp, None).await;
+            cache_upstream_response(&cache, &key, &resp, false).await;
 
             // 所有类型（MX/HTTPS 等）的空应答都做 NoData 负缓存
             if let CacheResult::Fresh(entry) = cache.get_cached(&key).await {

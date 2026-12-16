@@ -23,8 +23,7 @@
 //!   from the `target` (literal dotted-quad IPv4 or `{N}` placeholder
 //!   template filled from the match captures, e.g. `{1}.32.0.2`), `Respond`
 //!   (no upstream query); non-A/ANY qtypes → NODATA;
-//! - no match → NXDOMAIN `Respond` (or keep the stale fallback when the
-//!   cache served one).
+//! - no match → NXDOMAIN `Respond`.
 //!
 //! `match` accepts exactly four forms (see the design doc §5): empty
 //! (match-all), `group:{name}`, an inline domain set (`a.com,b.com`; a
@@ -56,7 +55,7 @@ use crate::plugins::util::{
     build_nodata, build_nxdomain, build_poison, build_servfail, make_query_msg, make_response_base, parse_name,
     rewrite_ttl_in_response, validate_domain,
 };
-use crate::query::{QueryContext, Step};
+use crate::query::{QueryContext, ResponseSource, Step};
 
 // ---------------------------------------------------------------------------
 // Match target
@@ -669,8 +668,12 @@ impl Rules {
                         subnet: *subnet,
                     };
                     match self.forward_query(ctx, upstream, opts).await {
-                        Ok(()) => Step::Respond,
+                        Ok(()) => {
+                            ctx.source = ResponseSource::Forward;
+                            Step::Respond
+                        }
                         Err(e) => {
+                            ctx.source = ResponseSource::ForwardError;
                             warn!("forward {} for {} failed: {}", upstream, ctx.name(), e);
                             ctx.response = Some(build_servfail(&ctx.msg));
                             ctx.action = format!("forward-error({upstream})");

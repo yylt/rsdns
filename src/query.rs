@@ -36,6 +36,16 @@ impl Step {
     }
 }
 
+/// Only a real forward failure permits fallback; only a success permits write-back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseSource {
+    Local,
+    Forward,
+    ForwardError,
+    Cache,
+    Stale,
+}
+
 /// Per-query context threaded through the whole pipeline.
 pub struct QueryContext {
     /// The original query message.
@@ -67,6 +77,7 @@ pub struct QueryContext {
     // State filled in by stages along the pipeline.
     /// Set by a responding stage (hosts / cache / rules).
     pub response: Option<Message>,
+    pub source: ResponseSource,
     /// Human-readable action label for logging/metrics (e.g. "hosts",
     /// "forward(default)", "block-nxdomain").
     pub action: String,
@@ -103,6 +114,7 @@ impl QueryContext {
             skip_cache: false,
             skip_balance: false,
             response: None,
+            source: ResponseSource::Local,
             action: String::new(),
             group: None,
             captures: Vec::new(),
@@ -113,6 +125,10 @@ impl QueryContext {
     /// Convenience: the lowercase query name without trailing dot.
     pub fn name(&self) -> &str {
         &self.key.name
+    }
+
+    pub fn dnssec_requested(&self) -> bool {
+        self.msg.metadata.checking_disabled || self.msg.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok)
     }
 
     pub fn qtype(&self) -> RecordType {
