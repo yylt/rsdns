@@ -26,6 +26,7 @@
 - **缓存**：LRU，可配置容量、TTL 范围。`cache.stale` 指定正向答案过期后额外保留的秒数（默认 `600`，即 10 分钟；设为 `0` 关闭）。过期后仍先查询上游，只有整个转发组失败才在保留期内返回仍保留的旧答案（TTL=0，不续期）。有效的 NXDOMAIN/NODATA 不触发回退；`skip_cache` 跳过普通缓存读写和回退，DO/CD 查询不使用过期答案。
 - **连接池**：共享连接、地址轮换与逐 IP 指数退避、地址族偏好
 - **文件源**：`groups` / `hosts` 支持 `file://` 源，`notify` 监听文件变化自动重载
+- **DDNS 别名**：`hosts: ["file:///etc/hosts", "example.com *.example.com"]` 保留系统 hosts 的标准格式。通配别名匹配任意层级子域，不匹配根域；更具体的 hosts 条目优先。所有查询类型均按目标名匹配分组和规则，同类型共享缓存，响应保留查询名。
 - **systemd notify**：监听器全部绑定后发送 `READY=1`（`Type=notify`）；`systemctl reload`（SIGHUP）重开查询日志，配合外部 logrotate 轮转压缩（不重载配置）
 - **ui**：可选内置 Web 状态页 + Prometheus `/metrics`（`ui:` 配置段；`/` 为手机友好的 HTML 仪表盘，`/metrics` 为 Prometheus 文本）
 

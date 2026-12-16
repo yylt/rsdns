@@ -22,6 +22,7 @@ A rule-driven standalone DNS server implemented in Rust, with composable listene
 - **Cache**: LRU with configurable capacity and TTL clamping. `cache.stale` sets how many seconds to retain positive answers after expiry (default `600`, or 10 minutes; set to `0` to disable). After expiry, rsdns still queries upstream first. Only if the entire forwarding group fails within the retention window can it serve a retained answer with TTL 0, without renewing it. Valid NXDOMAIN/NODATA replies never trigger fallback. `skip_cache` bypasses ordinary cache reads, writes and fallback; DO/CD queries never receive stale answers.
 - **Connection pool**: shared connections, address rotation, per-IP exponential backoff, address-family preference
 - **File sources**: `groups` / `hosts` support `file://` sources, auto-reloaded on change via `notify`
+- **DDNS aliases**: `hosts: ["file:///etc/hosts", "example.com *.example.com"]` keeps the system hosts file standard. The wildcard matches descendants at any depth, not the apex. More specific hosts entries win. All query types use the target name for groups and rules, sharing cache entries per type while replies retain the queried name.
 - **systemd notify**: sends `READY=1` once all listeners are bound (`Type=notify`); `systemctl reload` (SIGHUP) reopens the query log so an external logrotate can rotate/compress it (configuration is not reloaded)
 - **ui**: optional built-in web status page + Prometheus `/metrics` (`ui:` config section; `/` is a mobile-friendly HTML dashboard, `/metrics` is the Prometheus text endpoint)
 

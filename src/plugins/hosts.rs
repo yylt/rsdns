@@ -96,7 +96,11 @@ impl HostsTrieBuilder {
     /// Alias entry: `alias → original`.  The tag is the original domain
     /// (distinct from the numeric IP-list index tags).
     pub fn insert_alias(&mut self, alias: &str, original: &str) {
-        self.builder.insert(alias, original);
+        if let Some(suffix) = alias.strip_prefix("*.") {
+            self.builder.insert_subdomains(suffix, original);
+        } else {
+            self.builder.insert(alias, original);
+        }
     }
 
     pub fn build(self) -> HostsTrie {
@@ -252,10 +256,11 @@ impl Hosts {
     pub fn handle<'a>(&'a self, ctx: &'a mut QueryContext) -> Step {
         self.metrics.lookup_total.inc();
         let name = ctx.name().to_string();
-        match self.trie.read().lookup(&name) {
+        let trie = self.trie.read();
+        match trie.lookup(&name) {
             Lookup::Miss => Step::Continue,
             Lookup::Ips(ips) => self.respond_data(ctx, &name, ips),
-            Lookup::Alias(original) => match self.trie.read().lookup(original) {
+            Lookup::Alias(original) => match trie.lookup(original) {
                 Lookup::Ips(ips) => self.respond_data(ctx, &name, ips),
                 _ => {
                     // 原域名无 IP 映射（含原域名本身也是别名）：改写为原域名
@@ -408,12 +413,39 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_alias_respects_more_specific_hosts() {
+        let mut entries = [
+            "example.com *.example.com",
+            "192.168.1.10 c.example.com",
+            "192.168.1.20 a.c.example.com",
+        ];
+        for _ in 0..2 {
+            let t = test_trie(&entries);
+            assert_eq!(t.lookup("example.com"), Lookup::Miss);
+            assert_eq!(t.lookup("notexample.com"), Lookup::Miss);
+            assert_eq!(t.lookup("x.a.example.com."), Lookup::Alias("example.com"));
+            for (name, last) in [("c.example.com", 10), ("a.c.example.com", 20), ("b.c.example.com", 10)] {
+                assert_eq!(t.lookup(name), Lookup::Ips(&[Ipv4Addr::new(192, 168, 1, last).into()]));
+            }
+            entries.reverse();
+        }
+    }
+
+    #[test]
+    fn wildcard_alias_keeps_static_apex() {
+        let t = test_trie(&["10.0.0.1 example.com", "other.test *.example.com"]);
+        assert!(matches!(t.lookup("example.com"), Lookup::Ips(_)));
+        assert_eq!(t.lookup("a.example.com"), Lookup::Alias("other.test"));
+    }
+
+    #[test]
     fn test_resolve_host_name() {
         // 直接 IP、别名→原域名 IP、别名→无 IP（CNAME 新名称走网络）、循环别名、未命中。
         let h = hosts_stage(test_trie(&[
             "10.0.0.1 edge.com",
             "10.0.0.2 cdn1.com",
             "edge.com alias.com",
+            "example.com *.example.com",
             "lonely.com orphan.com", // orphan 无 IP → 改用新名称 orphan.com 走网络
             "b.com loop.com",
             "loop.com b.com", // 循环别名 → 回退网络解析
@@ -430,6 +462,10 @@ mod tests {
         );
         // orphan.com 是 lonely.com 的别名，而 lonely.com 无 IP → 沿别名取新名称 lonely.com 走网络。
         assert_eq!(h.resolve_host_name("orphan.com"), HostResolution::Network("lonely.com".into()));
+        assert_eq!(
+            h.resolve_host_name("a.example.com"),
+            HostResolution::Network("example.com".into())
+        );
         // 循环别名 → 回退网络解析当前名。
         assert_eq!(h.resolve_host_name("b.com"), HostResolution::Network("b.com".into()));
         // 未命中 → 用原名称走网络解析。

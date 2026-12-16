@@ -49,6 +49,7 @@ cache:
   stale: 600
 hosts:
   - "0.0.0.0 rsdns-test-blocked.example.com"
+  - "rsdns-test-blocked.example.com *.alias.test"
 rules:
   - match: group:ad
     action:
@@ -83,6 +84,7 @@ cache:
   stale: 600
 hosts:
   - "0.0.0.0 rsdns-test-blocked.example.com"
+  - "rsdns-test-blocked.example.com *.alias.test"
 rules:
   - match: group:ad
     action:
@@ -508,18 +510,17 @@ func TestRsdnsHosts() error {
 	}
 	defer cli.Close()
 
-	hosts, err := cli.LookupHost("rsdns-test-blocked.example.com")
-	if err != nil {
-		return fmt.Errorf("hosts: %w", err)
-	}
-	log.Printf("[rsdns-test] hosts → %v", hosts)
-	for _, h := range hosts {
-		if h == "0.0.0.0" {
-			log.Printf("[rsdns-test] PASS")
-			return nil
+	for _, name := range []string{"rsdns-test-blocked.example.com", "a.b.alias.test"} {
+		hosts, err := cli.LookupHost(name)
+		if err != nil {
+			return fmt.Errorf("hosts %s: %w", name, err)
+		}
+		if len(hosts) != 1 || hosts[0] != "0.0.0.0" {
+			return fmt.Errorf("hosts %s: expected 0.0.0.0, got: %v", name, hosts)
 		}
 	}
-	return fmt.Errorf("expected 0.0.0.0, got: %v", hosts)
+	log.Printf("[rsdns-test] PASS")
+	return nil
 }
 
 func TestRsdnsReject() error {

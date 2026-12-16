@@ -118,6 +118,8 @@ hosts:
   - "0.0.0.0 ad-domain.com"        # exact + all subdomains → 0.0.0.0
   - "edge.example.com cdn1.example.com cdn2.example.com"   # alias line
   - "file:/etc/hosts"
+  # DDNS: match all subdomain depths, not the apex. More specific hosts win.
+  # - "example.com *.example.com"
 
 # Rules: matched in order, first hit stops.
 # qtype: uppercase names only; comma-separated OR match (e.g. "A, AAAA").
