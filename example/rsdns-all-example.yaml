@@ -199,6 +199,7 @@ rules:
     action:
       type: forward
       upstream: default
+      resolve_cname: true  # Default; set to false to preserve upstream CNAME chains.
       deny_qtypes: ["HTTPS"]
 
 # Query log (optional): per-query access log with template placeholders.

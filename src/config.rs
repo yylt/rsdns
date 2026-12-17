@@ -312,7 +312,7 @@ pub enum RuleActionConfig {
         /// (owner rewritten to the queried name); an empty result drops it
         /// and continues with the next answer; a CNAME result keeps the
         /// original response untouched (no further chaining).
-        #[serde(default)]
+        #[serde(default = "default_resolve_cname")]
         resolve_cname: bool,
         /// Fixed EDNS Client Subnet (RFC 7871) advertised to the upstream,
         /// as a CIDR string e.g. `203.0.113.0/24`.  Every query this
@@ -347,6 +347,10 @@ pub enum BlockResponse {
 
 fn default_block_response() -> BlockResponse {
     BlockResponse::Nxdomain
+}
+
+fn default_resolve_cname() -> bool {
+    true
 }
 
 /// Query log configuration.
@@ -466,7 +470,7 @@ ui:
         let yaml = r#"
 rules:
   - match: ""
-    action: { type: forward, upstream: default, resolve_cname: true }
+    action: { type: forward, upstream: default, resolve_cname: false }
   - match: ""
     action: { type: forward, upstream: default }
 "#;
@@ -475,11 +479,11 @@ rules:
         let configs: Vec<RuleConfig> = serde_yaml::from_value(raw).unwrap();
         assert_eq!(configs.len(), 2);
         match &configs[0].action {
-            RuleActionConfig::Forward { resolve_cname, .. } => assert!(*resolve_cname),
+            RuleActionConfig::Forward { resolve_cname, .. } => assert!(!*resolve_cname),
             other => panic!("expected Forward, got {other:?}"),
         }
         match &configs[1].action {
-            RuleActionConfig::Forward { resolve_cname, .. } => assert!(!*resolve_cname, "default must be false"),
+            RuleActionConfig::Forward { resolve_cname, .. } => assert!(*resolve_cname, "default must be true"),
             other => panic!("expected Forward, got {other:?}"),
         }
     }

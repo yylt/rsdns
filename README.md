@@ -20,7 +20,7 @@
   - DoH3（`h3://`）
   - DoQ（`quic://`）
 - **查询管道**：`hosts → groups → cache → rules → cloudflare → balance`，未命中规则返回 NXDOMAIN/SERVFAIL
-- **规则**：`block`（NXDomain / 毒化 IP）、`cname`（重写 + 递归解析）、`forward`（转发到上游池，可选 TTL 覆盖 / resolve_cname）、`rewrite`（合成 A 记录）
+- **规则**：`block`（NXDomain / 毒化 IP）、`cname`（重写 + 递归解析）、`forward`（转发到上游池，可选 TTL 覆盖，`resolve_cname` 默认为 `true`）、`rewrite`（合成 A 记录）
 - **balance（后置应答）**：`prefers` CIDR 优先级、`mode`（`round_robin` / `speed`）、`max_answers` 截断；仅 group 的 `skip_balance` 可跳过，缓存命中仍执行
 - **cloudflare（独立后置应答）**：顶级 `cloudflare` 对 CF 网段内的 HTTPS/A/AAAA 应答做模板替代（`ech` / `a` / `aaaa`，各字段格式为 `domain@upstream`）；不受 group 跳过标志或 balance 开关影响，保留 DNSSEC 保护与失败回退
 - **缓存**：LRU，可配置容量、TTL 范围。`cache.stale` 指定正向答案过期后额外保留的秒数（默认 `600`，即 10 分钟；设为 `0` 关闭）。过期后仍先查询上游，只有整个转发组失败才在保留期内返回仍保留的旧答案（TTL=0，不续期）。有效的 NXDOMAIN/NODATA 不触发回退；`skip_cache` 跳过普通缓存读写和回退，DO/CD 查询不使用过期答案。
