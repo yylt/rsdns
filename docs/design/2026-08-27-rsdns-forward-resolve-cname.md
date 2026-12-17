@@ -13,7 +13,7 @@ CNAME 而不带最终地址（如非递归 / 权威上游）的情况没有处�
 
 ## 2. 目标
 
-新增 `forward.resolve_cname: bool`（默认 `false`，不改变现有行为）。启用后，当
+新增 `forward.resolve_cname: bool`（默认 `true`，可显式设为 `false` 关闭）。启用后，当
 上游应答**第一条**是 CNAME 记录时，主动解析其 target：
 
 - 若应答中**连续多条都是 CNAME**（纯 CNAME 链，如 `static.eeo.cn →
@@ -56,7 +56,7 @@ CNAME 而不带最终地址（如非递归 / 权威上游）的情况没有处�
 
 ```rust
 /// 上游应答第一条为 CNAME 时，主动解析其 target（同 upstream、同 qtype）。
-#[serde(default)]
+#[serde(default = "default_resolve_cname")]
 resolve_cname: bool,
 ```
 

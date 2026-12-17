@@ -16,7 +16,7 @@ A rule-driven standalone DNS server implemented in Rust, with composable listene
   - DoH3 (`h3://`)
   - DoQ (`quic://`)
 - **Query pipeline**: `hosts → groups → cache → rules → cloudflare → balance`; unmatched queries fall back to NXDOMAIN/SERVFAIL
-- **Rules**: `block` (NXDomain or poison IP), `cname` (rewrite + recursive resolve), `forward` (named upstream pool, optional TTL override / resolve_cname), `rewrite` (synthesized A record)
+- **Rules**: `block` (NXDomain or poison IP), `cname` (rewrite + recursive resolve), `forward` (named upstream pool, optional TTL override, `resolve_cname` defaults to `true`), `rewrite` (synthesized A record)
 - **balance (post-pass)**: `prefers` CIDR priority, `mode` (`round_robin` / `speed`), `max_answers` cap; only group `skip_balance` bypasses it, not cache hits
 - **cloudflare (independent post-pass)**: top-level `cloudflare` substitutes HTTPS/A/AAAA answers inside the built-in CF ranges (`ech` / `a` / `aaaa`, each using `domain@upstream`); independent of group skip flags and balance configuration, retaining DNSSEC guards and failure fallback
 - **Cache**: LRU with configurable capacity and TTL clamping. `cache.stale` sets how many seconds to retain positive answers after expiry (default `600`, or 10 minutes; set to `0` to disable). After expiry, rsdns still queries upstream first. Only if the entire forwarding group fails within the retention window can it serve a retained answer with TTL 0, without renewing it. Valid NXDOMAIN/NODATA replies never trigger fallback. `skip_cache` bypasses ordinary cache reads, writes and fallback; DO/CD queries never receive stale answers.
